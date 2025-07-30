@@ -18,7 +18,16 @@ from serial_comm.port_handler import SerialHandler
 from data.dummy_data import generate_dummy_data
 
 class CanSatGCSApp:
+    # Static reference for event logging from SerialHandler
+    instance = None
     def __init__(self, root):
+        CanSatGCSApp.instance = self
+        self.recording = False
+        self.csv_file = None
+        self.csv_writer = None
+        self.csv_fields = [
+            "time", "voltage", "gps_lat", "gps_lon", "altitude", "temperature", "pressure", "vertical_speed", "current", "gyro_x", "gyro_y", "gyro_z", "battery"
+        ]
         self.root = root
         self.root.title(settings.WINDOW_TITLE)
         self.root.geometry(f"{settings.WINDOW_WIDTH}x{settings.WINDOW_HEIGHT}")
@@ -46,25 +55,45 @@ class CanSatGCSApp:
         team_label = tk.Label(header, text=settings.TEAM_NAME, fg="#fff", bg="#222", font=("Segoe UI", 18, "bold"))
         team_label.pack(side="left", padx=10)
 
-        # Main layout
-        main = tk.Frame(self.root, bg=settings.THEME["background"])
-        main.pack(fill="both", expand=True)
+        # Main layout with vertical scrollbar
+        container = tk.Frame(self.root, bg=settings.THEME["background"])
+        container.pack(fill="both", expand=True)
+        canvas = tk.Canvas(container, bg=settings.THEME["background"])
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        main = tk.Frame(canvas, bg=settings.THEME["background"])
+        main.bind(
+            "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.create_window((0, 0), window=main, anchor="nw")
 
-
-        # Use a grid for equal spacing
+        # Use a grid for two columns of 3 graphs each, no extra space
         main.grid_rowconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+        main.grid_rowconfigure(2, weight=1)
         main.grid_columnconfigure(0, weight=1)
         main.grid_columnconfigure(1, weight=1)
-        main.grid_columnconfigure(2, weight=1)
+        main.grid_columnconfigure(2, weight=0)
 
-        # Left panel (4 stacked graphs, equal size)
-        left = tk.Frame(main, bg=settings.THEME["background"])
-        left.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
+        # Two columns for 6 graphs (3 per column)
         self.left_figs = []
         self.left_axes = []
         self.left_canvases = []
-        self.left_titles = ["Altitude", "Temperature", "Pressure", "Velocity"]
+        self.left_titles = [
+            "Altitude (m)",
+            "Temperature (°C)",
+            "Pressure (hPa)",
+            "Velocity (m/s)",
+            "Voltage (V)",
+            "Current (A)"
+        ]
         for i, title in enumerate(self.left_titles):
+            col = 0 if i < 3 else 1
+            row = i if i < 3 else i - 3
+            frame = tk.Frame(main, bg=settings.THEME["background"])
+            frame.grid(row=row, column=col, sticky="nsew", padx=6, pady=6)
             fig = Figure(figsize=(3, 2), dpi=100)
             ax = fig.add_subplot(111)
             ax.set_title(title, color="#fff", fontsize=10)
@@ -72,15 +101,15 @@ class CanSatGCSApp:
             ax.tick_params(axis='y', colors='#aaa')
             fig.patch.set_facecolor(settings.THEME["background"])
             ax.set_facecolor(settings.THEME["background"])
-            canvas = FigureCanvasTkAgg(fig, master=left)
-            canvas.get_tk_widget().pack(pady=5, fill="both", expand=True)
+            canvas_fig = FigureCanvasTkAgg(fig, master=frame)
+            canvas_fig.get_tk_widget().pack(fill="both", expand=True)
             self.left_figs.append(fig)
             self.left_axes.append(ax)
-            self.left_canvases.append(canvas)
+            self.left_canvases.append(canvas_fig)
 
         # Center panel (Gyroscope main graph, same size as left graphs)
         center = tk.Frame(main, bg=settings.THEME["background"])
-        center.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
+        center.grid(row=0, column=2, rowspan=3, sticky="nsew", padx=10, pady=10)
         self.gyro_fig = Figure(figsize=(3, 2), dpi=100)
         self.gyro_ax = self.gyro_fig.add_subplot(111)
         self.gyro_ax.set_title("Gyroscope (Pitch, Roll, Yaw)", color="#fff", fontsize=10)
@@ -97,15 +126,18 @@ class CanSatGCSApp:
         self.gyro_canvas = FigureCanvasTkAgg(self.gyro_fig, master=center)
         self.gyro_canvas.get_tk_widget().pack(fill="both", expand=True)
 
-        # Right panel
+        # Right panel (mission log, map, etc.)
         right = tk.Frame(main, bg=settings.THEME["background"], width=220)
-        right.grid(row=0, column=2, sticky="nsew", padx=10, pady=10)
-        # Camera status
-        cam_status = tk.Label(right, text="No Camera Output Found", fg="#fff", bg="#444", font=("Consolas", 10), width=24, height=2)
-        cam_status.pack(pady=8)
+        right.grid(row=0, column=3, rowspan=3, sticky="nsew", padx=10, pady=10)
+        # Camera status (check for real camera port, else show not connected)
+        self.cam_status = tk.Label(right, text="Checking camera...", fg="#fff", bg="#444", font=("Consolas", 10), width=24, height=2)
+        self.cam_status.pack(pady=8)
         # Time display
         self.time_label = tk.Label(right, text="--:--:--", fg="#fff", bg="#222", font=("Segoe UI", 22, "bold"), width=12)
         self.time_label.pack(pady=8)
+        # Battery percentage
+        self.battery_label = tk.Label(right, text="Battery: --%", fg="#fff", bg="#222", font=("Segoe UI", 14), width=18)
+        self.battery_label.pack(pady=8)
         # Buttons (no Start Mission)
         btn_frame = tk.Frame(right, bg=settings.THEME["background"])
         btn_frame.pack(pady=8)
@@ -118,14 +150,31 @@ class CanSatGCSApp:
         log_label.pack(pady=(10, 0))
         self.log_box = tk.Text(right, height=12, width=28, bg="#181", fg="#0f0", font=("Consolas", 9), state="disabled")
         self.log_box.pack(pady=2)
-        # Map integration for GPS
-        self.map_label = tk.Label(right, text="Map: --, --", fg="#fff", bg="#222", font=("Consolas", 10), width=28)
-        self.map_label.pack(pady=8)
+        # Map integration for GPS (real map)
+        try:
+            from tkintermapview import TkinterMapView
+            self.map_widget = TkinterMapView(right, width=200, height=180, corner_radius=8)
+            self.map_widget.set_position(0, 0)  # Default to (0,0)
+            self.map_marker = self.map_widget.set_marker(0, 0, text="CanSat")
+            self.map_widget.pack(pady=8)
+        except ImportError:
+            self.map_widget = None
+            self.map_marker = None
+            self.map_label = tk.Label(right, text="Map: --, --", fg="#fff", bg="#222", font=("Consolas", 10), width=28)
+            self.map_label.pack(pady=8)
 
         # Data storage for plots
+        self._check_camera_port()
+
+    def _check_camera_port(self):
+        # This is a placeholder: checks for a common camera device on Windows (e.g., video0)
+        # You can expand this logic for your hardware
+        # On Windows, camera devices are not files, so we just show not connected
+        # For real detection, integrate OpenCV or similar
+        self.cam_status.config(text="No Camera Connected", bg="#a22")
         self.data_history = {
-            'Altitude': [], 'Temperature': [], 'Pressure': [], 'Velocity': [],
-            'gyro_x': [], 'gyro_y': [], 'gyro_z': [], 'time': [], 'gps_lat': [], 'gps_lon': []
+            'Altitude (m)': [], 'Temperature (°C)': [], 'Pressure (hPa)': [], 'Velocity (m/s)': [], 'Voltage (V)': [], 'Current (A)': [],
+            'gyro_x': [], 'gyro_y': [], 'gyro_z': [], 'time': [], 'gps_lat': [], 'gps_lon': [], 'battery': []
         }
 
 
@@ -137,25 +186,35 @@ class CanSatGCSApp:
         modal.transient(self.root)
         tk.Label(modal, text="Select Serial Port:", font=("Segoe UI", 12, "bold")).pack(pady=(18, 5))
         ports = self.serial_handler.list_available_ports()
-        port_var = tk.StringVar(value=ports[0] if ports else "")
-        combo = ttk.Combobox(modal, textvariable=port_var, values=ports, state="readonly")
+        port_options = ports.copy() if ports else []
+        port_options.append("Dummy Mode")
+        port_var = tk.StringVar(value=port_options[0])
+        combo = ttk.Combobox(modal, textvariable=port_var, values=port_options, state="readonly")
         combo.pack(pady=5)
         status_label = tk.Label(modal, text="", fg="#f00")
         status_label.pack(pady=2)
 
         def refresh_ports():
             ports = self.serial_handler.list_available_ports()
-            combo['values'] = ports
-            if ports:
-                port_var.set(ports[0])
-            else:
-                port_var.set("")
+            port_options = ports.copy() if ports else []
+            port_options.append("Dummy Mode")
+            combo['values'] = port_options
+            port_var.set(port_options[0])
         ttk.Button(modal, text="Refresh", command=refresh_ports).pack(pady=2)
 
         def try_connect():
             port = port_var.get()
+            if port == "Dummy Mode":
+                self._log("[INFO] Dummy mode selected.")
+                self.use_dummy = True
+                modal.destroy()
+                self._start_data_loop()
+                return
             if not port:
-                status_label.config(text="Please select a port.")
+                self._log("[WARN] No serial ports found. Switching to dummy mode.")
+                self.use_dummy = True
+                modal.destroy()
+                self._start_data_loop()
                 return
             ok = self.serial_handler.connect(port)
             if ok:
@@ -205,7 +264,7 @@ class CanSatGCSApp:
 
     def _update_plots(self, data):
         # Update left panel plots
-        for i, key in enumerate(["altitude", "temperature", "pressure", "vertical_speed"]):
+        for i, key in enumerate(["altitude", "temperature", "pressure", "vertical_speed", "voltage", "current"]):
             val = data.get(key, 0)
             title = self.left_titles[i]
             self.data_history[title].append(val)
@@ -229,12 +288,28 @@ class CanSatGCSApp:
         self.gyro_ax.relim()
         self.gyro_ax.autoscale_view()
         self.gyro_canvas.draw()
-        # Update map label with GPS
-        lat = data.get('gps', {}).get('lat', '--')
-        lon = data.get('gps', {}).get('lon', '--')
-        self.data_history['gps_lat'].append(lat)
-        self.data_history['gps_lon'].append(lon)
-        self.map_label.config(text=f"Map: {lat}, {lon}")
+        # Update map widget with GPS
+        lat = data.get('gps', {}).get('lat', None)
+        lon = data.get('gps', {}).get('lon', None)
+        self.data_history['gps_lat'].append(lat if lat is not None else '--')
+        self.data_history['gps_lon'].append(lon if lon is not None else '--')
+        if self.map_widget and lat not in (None, '--') and lon not in (None, '--'):
+            try:
+                lat_f = float(lat)
+                lon_f = float(lon)
+                self.map_widget.set_position(lat_f, lon_f)
+                if self.map_marker:
+                    self.map_marker.set_position(lat_f, lon_f)
+                else:
+                    self.map_marker = self.map_widget.set_marker(lat_f, lon_f, text="CanSat")
+            except Exception:
+                pass
+        elif hasattr(self, 'map_label'):
+            self.map_label.config(text=f"Map: {lat}, {lon}")
+        # Update battery label
+        battery = data.get('battery', '--')
+        self.data_history['battery'].append(battery)
+        self.battery_label.config(text=f"Battery: {battery}%")
         # Log time
         t = data.get('time', time.strftime("%H:%M:%S"))
         self.data_history['time'].append(t)
@@ -249,10 +324,48 @@ class CanSatGCSApp:
         self._log("[MISSION] Mission started.")
 
     def _start_recording(self):
-        self._log("[RECORD] Data recording started.")
+        import csv
+        if not self.recording:
+            filename = time.strftime("recording_%Y%m%d_%H%M%S.csv")
+            self.csv_file = open(filename, mode="w", newline="")
+            self.csv_writer = csv.DictWriter(self.csv_file, fieldnames=self.csv_fields)
+            self.csv_writer.writeheader()
+            self.recording = True
+            self._log(f"[RECORD] Data recording started: {filename}")
+        else:
+            self._log("[RECORD] Already recording.")
 
     def _stop_recording(self):
-        self._log("[RECORD] Data recording stopped.")
+        if self.recording:
+            self.recording = False
+            if self.csv_file:
+                self.csv_file.close()
+                self.csv_file = None
+                self.csv_writer = None
+            self._log("[RECORD] Data recording stopped.")
+        else:
+            self._log("[RECORD] Not currently recording.")
+        # Save to CSV if recording
+        if self.recording and self.csv_writer:
+            row = {
+                "time": data.get("time", time.strftime("%H:%M:%S")),
+                "voltage": data.get("voltage", ""),
+                "gps_lat": data.get("gps", {}).get("lat", ""),
+                "gps_lon": data.get("gps", {}).get("lon", ""),
+                "altitude": data.get("altitude", ""),
+                "temperature": data.get("temperature", ""),
+                "pressure": data.get("pressure", ""),
+                "vertical_speed": data.get("vertical_speed", ""),
+                "current": data.get("current", ""),
+                "gyro_x": data.get("gyro", {}).get("x", ""),
+                "gyro_y": data.get("gyro", {}).get("y", ""),
+                "gyro_z": data.get("gyro", {}).get("z", ""),
+                "battery": data.get("battery", "")
+            }
+            try:
+                self.csv_writer.writerow(row)
+            except Exception as e:
+                self._log(f"[ERROR] Failed to write CSV: {e}")
 
 
 if __name__ == "__main__":
