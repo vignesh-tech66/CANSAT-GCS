@@ -345,27 +345,7 @@ class CanSatGCSApp:
             self._log("[RECORD] Data recording stopped.")
         else:
             self._log("[RECORD] Not currently recording.")
-        # Save to CSV if recording
-        if self.recording and self.csv_writer:
-            row = {
-                "time": data.get("time", time.strftime("%H:%M:%S")),
-                "voltage": data.get("voltage", ""),
-                "gps_lat": data.get("gps", {}).get("lat", ""),
-                "gps_lon": data.get("gps", {}).get("lon", ""),
-                "altitude": data.get("altitude", ""),
-                "temperature": data.get("temperature", ""),
-                "pressure": data.get("pressure", ""),
-                "vertical_speed": data.get("vertical_speed", ""),
-                "current": data.get("current", ""),
-                "gyro_x": data.get("gyro", {}).get("x", ""),
-                "gyro_y": data.get("gyro", {}).get("y", ""),
-                "gyro_z": data.get("gyro", {}).get("z", ""),
-                "battery": data.get("battery", "")
-            }
-            try:
-                self.csv_writer.writerow(row)
-            except Exception as e:
-                self._log(f"[ERROR] Failed to write CSV: {e}")
+        # (Removed block that incorrectly tried to write CSV row using undefined 'data')
 
 
 if __name__ == "__main__":
